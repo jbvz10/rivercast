@@ -1,0 +1,59 @@
+name: Update Rivercast
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [rivercast.zip, .github/workflows/update.yml]
+  schedule:
+    - cron: "23 * * * *"
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: update
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Get the last run's data
+        uses: actions/cache/restore@v6
+        with:
+          path: state
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: state-
+      - name: Set up
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq poppler-utils
+          pip install -q numpy omfiles eccodes pillow openpyxl
+          unzip -q rivercast.zip -d new
+          python new/setup_state.py new state history.json
+      - name: Update the forecasts
+        run: python new/update.py state site
+        env:
+          FORCE_ALL: ${{ github.event_name != 'schedule' }}
+      - uses: actions/cache/save@v6
+        with:
+          path: state
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: pages
+        uses: actions/deploy-pages@v5
+      - name: Save the forecast history once a day
+        run: |
+          [ "$(git log -1 --format=%cs -- history.json)" = "$(date -u +%F)" ] && exit 0
+          cp state/rivercast/history.json history.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add history.json
+          git diff --cached --quiet || { git commit -qm "Save forecast history"; git pull -q --rebase; git push -q; }
