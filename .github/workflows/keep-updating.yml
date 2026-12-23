@@ -1,0 +1,79 @@
+name: Keep Rivercast updating
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/keep-updating.yml]
+  schedule:
+    - cron: "47 */2 * * *"
+permissions:
+  actions: write
+  contents: write
+  pages: write
+  id-token: write
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: update
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Get the last run's data
+        uses: actions/cache/restore@v6
+        with:
+          path: state
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: state-
+      - name: Set up
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq poppler-utils
+          pip install -q numpy omfiles eccodes pillow openpyxl
+          unzip -q rivercast.zip -d new
+          python new/setup_state.py new state history.json
+      - name: Update the forecasts
+        run: python new/update.py state site
+        env:
+          FORCE_ALL: ${{ github.event_name == 'push' }}
+      - uses: actions/cache/save@v6
+        with:
+          path: state
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: pages
+        uses: actions/deploy-pages@v5
+      - name: Save the forecast history once a day
+        continue-on-error: true
+        run: |
+          today=$(date -u +%F)
+          [ "$(cat last-saved.txt 2>/dev/null)" = "$today" ] && exit 0
+          cp state/rivercast/history.json history.json
+          echo "$today" > last-saved.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add history.json last-saved.txt
+          git commit -qm "Save forecast history"
+          git pull -q --rebase
+          git push -q
+  next:
+    # GitHub's own timer often skips runs, so each run starts the next one about an hour later.
+    needs: update
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    concurrency:
+      group: next
+      cancel-in-progress: true
+    steps:
+      - run: sleep 52m
+      - run: for i in 1 2 3; do gh workflow run keep-updating.yml --repo "$GITHUB_REPOSITORY" --ref main && exit 0; sleep 60; done; exit 1
+        env:
+          GH_TOKEN: ${{ github.token }}
