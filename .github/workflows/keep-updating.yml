@@ -5,21 +5,43 @@ on:
     branches: [main]
     paths: [.github/workflows/keep-updating.yml]
   schedule:
-    - cron: "47 */2 * * *"
+    - cron: "7,22,37,52 * * * *"
 permissions:
   actions: write
   contents: write
   pages: write
   id-token: write
 jobs:
+  check:
+    # A timer run is only the backup: it does nothing unless the site is more than 75 minutes old.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      go: ${{ steps.age.outputs.go }}
+    steps:
+      - id: age
+        env:
+          EVENT: ${{ github.event_name }}
+          SITE: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+        run: |
+          go=true
+          if [ "$EVENT" = schedule ]; then
+            made=$(curl -fsS --max-time 30 --retry 3 "$SITE/maps/index.json?x=$GITHUB_RUN_ID" | jq -r '.generated | floor') || made=0
+            age=$(( ($(date +%s) - ${made:-0}) / 60 ))
+            echo "The site's data is $age minutes old."
+            [ "$age" -lt 75 ] && go=false
+          fi
+          echo "go=$go" >> "$GITHUB_OUTPUT"
   update:
+    needs: check
+    if: ${{ !cancelled() && needs.check.outputs.go != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     concurrency:
       group: update
     environment:
       name: github-pages
-      url: ${{ steps.pages.outputs.page_url }}
+      url: ${{ steps.pages2.outputs.page_url || steps.pages.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -49,6 +71,13 @@ jobs:
         with:
           path: site
       - id: pages
+        continue-on-error: true
+        uses: actions/deploy-pages@v5
+      - name: Wait before trying to publish again
+        if: ${{ steps.pages.outcome == 'failure' }}
+        run: sleep 90
+      - id: pages2
+        if: ${{ steps.pages.outcome == 'failure' }}
         uses: actions/deploy-pages@v5
       - name: Save the forecast history once a day
         continue-on-error: true
@@ -66,7 +95,7 @@ jobs:
   next:
     # GitHub's own timer often skips runs, so each run starts the next one about an hour later.
     needs: update
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.update.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 70
     concurrency:
@@ -74,6 +103,6 @@ jobs:
       cancel-in-progress: true
     steps:
       - run: sleep 52m
-      - run: for i in 1 2 3; do gh workflow run keep-updating.yml --repo "$GITHUB_REPOSITORY" --ref main && exit 0; sleep 60; done; exit 1
+      - run: for i in 1 2 3 4 5; do gh workflow run keep-updating.yml --repo "$GITHUB_REPOSITORY" --ref main && exit 0; sleep 60; done; exit 1
         env:
           GH_TOKEN: ${{ github.token }}
